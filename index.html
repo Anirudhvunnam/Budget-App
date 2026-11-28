@@ -346,8 +346,11 @@ tr:hover td { background: #FAFAF8; }
       <span class="live-dot" id="live-badge" style="display:none">Live</span>
     </div>
     <div class="hdr-right">
-      <select class="hdr-select" id="monthSelect" onchange="filterMonth()">
+      <select class="hdr-select" id="monthSelect" onchange="filterMonth()" title="Filter by transaction date">
         <option value="">All months</option>
+      </select>
+      <select class="hdr-select" id="uploadSelect" onchange="filterUpload()" title="Filter by the day it was uploaded">
+        <option value="">All uploads</option>
       </select>
       <button class="hdr-btn manage" id="manageBtn" onclick="toggleManage()">⚙ Manage</button>
       <span class="hdr-user" id="hdr-user"></span>
@@ -565,6 +568,7 @@ let WHO_OPTS = [
 ];
 let allTx = [];
 let activeMonth = '';
+let activeUpload = '';
 let bChart, tChart;
 let authMode = 'signin';
 
@@ -749,7 +753,7 @@ function subscribeTransactions() {
   if(unsubscribeTx) unsubscribeTx();
   unsubscribeTx = txCol().orderBy('date','asc').onSnapshot(snap => {
     allTx = snap.docs.map(d=>({id:d.id, ...d.data()}));
-    populateMonthFilter(); populateCardFilter(); refresh();
+    populateMonthFilter(); populateUploadFilter(); populateCardFilter(); refresh();
   }, err => { console.error(err); });
 }
 async function saveTxTag(docId, field, val) {
@@ -783,6 +787,7 @@ async function uploadTxBatch(txArray, fileResults=[], crossFileDupes=0) {
         amount: t.amount, card: t.card||'',
         category: autocat, who: 'us',
         uploadedBy: currentUser.displayName||currentUser.email,
+        uploadDate: localDateStr(new Date()),
         uploadedAt: firebase.firestore.FieldValue.serverTimestamp(),
       });
     });
@@ -799,7 +804,10 @@ async function uploadTxBatch(txArray, fileResults=[], crossFileDupes=0) {
 async function clearAllTx() {
   const tx = visTx();
   if (!tx.length) { toast('No transactions to clear'); return; }
-  const scope = activeMonth ? `all transactions in ${fmtMonth(activeMonth)}` : 'ALL transactions';
+  const scopeParts = [];
+  if (activeMonth)  scopeParts.push(`dated ${fmtMonth(activeMonth)}`);
+  if (activeUpload) scopeParts.push(`uploaded ${fmtUploadDay(activeUpload)}`);
+  const scope = scopeParts.length ? `transactions ${scopeParts.join(' and ')}` : 'ALL transactions';
   if (!confirm(`Delete ${tx.length} ${scope}? This cannot be undone.`)) return;
   // Delete in chunks
   const CHUNK = 400;
@@ -905,8 +913,8 @@ function parseCsvAmount(row) {
     const debit  = parseFloat((row[debitKey]  || '').replace(/[$,]/g, '')) || 0;
     const credit = parseFloat((row[creditKey] || '').replace(/[$,]/g, '')) || 0;
     // Debit = money spent (positive), Credit = return/payment (negative)
-    if (debit  > 0) return  debit;
-    if (credit > 0) return -credit;
+    if (debit !== 0)  return  Math.abs(debit);
+    if (credit !== 0) return -Math.abs(credit);   // Citi writes refunds as negative credits
     return 0;
   }
 
@@ -986,14 +994,42 @@ function addWho() {
 // ─────────────────────────────────────────────────────
 //  FILTERS
 // ─────────────────────────────────────────────────────
+function localDateStr(d){
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+}
+// Upload day for a transaction; older docs without uploadDate fall back to their server timestamp
+function uploadDateOf(t){
+  if (t.uploadDate) return t.uploadDate;
+  if (t.uploadedAt && typeof t.uploadedAt.toDate==='function') return localDateStr(t.uploadedAt.toDate());
+  return '';
+}
+function fmtUploadDay(d){
+  const dt=new Date(d+'T00:00:00');
+  return isNaN(dt)?d:dt.toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});
+}
 function populateMonthFilter() {
-  const months=[...new Set(allTx.map(t=>t.date.slice(0,7)).filter(Boolean))].sort().reverse();
+  const months=[...new Set(allTx.map(t=>(t.date||'').slice(0,7)).filter(Boolean))].sort().reverse();
   id('monthSelect').innerHTML='<option value="">All months</option>'+
     months.map(m=>`<option value="${m}">${fmtMonth(m)}</option>`).join('');
+  id('monthSelect').value = months.includes(activeMonth) ? activeMonth : '';
+}
+function populateUploadFilter() {
+  const counts={};
+  allTx.forEach(t=>{ const d=uploadDateOf(t); if(d) counts[d]=(counts[d]||0)+1; });
+  const days=Object.keys(counts).sort().reverse();
+  id('uploadSelect').innerHTML='<option value="">All uploads</option>'+
+    days.map(d=>`<option value="${d}">Uploaded ${fmtUploadDay(d)} (${counts[d]})</option>`).join('');
+  id('uploadSelect').value = days.includes(activeUpload) ? activeUpload : '';
 }
 function filterMonth(){ activeMonth=id('monthSelect').value; refresh(); }
+function filterUpload(){ activeUpload=id('uploadSelect').value; refresh(); }
 function fmtMonth(m){ if(!m)return''; const [y,mo]=m.split('-'); return new Date(y,mo-1).toLocaleDateString('en-US',{month:'long',year:'numeric'}); }
-function visTx(){ return activeMonth?allTx.filter(t=>t.date.startsWith(activeMonth)):allTx; }
+function visTx(){
+  return allTx.filter(t =>
+    (!activeMonth  || (t.date||'').startsWith(activeMonth)) &&
+    (!activeUpload || uploadDateOf(t)===activeUpload)
+  );
+}
 function populateCatFilter(){
   id('fCat').innerHTML='<option value="">All categories</option>'+
     BUCKETS.map(b=>`<option value="${b.key}">${esc(b.label)}</option>`).join('');
@@ -1304,6 +1340,7 @@ async function saveManual() {
     who: who || 'us',
     manual: true,
     uploadedBy: currentUser.displayName || currentUser.email || 'unknown',
+    uploadDate: localDateStr(new Date()),
     uploadedAt: firebase.firestore.FieldValue.serverTimestamp(),
   };
 
